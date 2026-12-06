@@ -1,0 +1,13 @@
+{
+  "id": "your-kaggle-username/wangp-showrunner-worker",
+  "title": "wangp-showrunner-worker",
+  "code_file": "worker.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_internet": "false",
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "model_sources": []
+}

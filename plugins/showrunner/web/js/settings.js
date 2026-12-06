@@ -15,12 +15,20 @@ export async function openSettings(changed) {
   let settings;
   try { settings = await api.settings(); } catch (error) { toast(error.message, 'error'); return; }
   const back = h(`<div class="modal-back"><div class="modal settings-modal" role="dialog" aria-modal="true" aria-label="Settings"><h3>Settings</h3>
-    <div class="col" style="gap:10px">${OPTIONS.map(([key, title, text]) => `<label class="setting-row" data-setting="${key}"><span><b>${title}</b><span class="muted">${text}</span></span>
+    <div class="col" style="gap:10px"><label class="setting-row"><span><b>Render with</b><span class="muted">Choose where the Showrunner makes ordinary video shots. Kaggle runs asynchronously; unsupported shots are refused rather than silently rendered locally.</span></span>
+      <select class="select" data-render-backend aria-label="Render with"><option value="local">WanGP on this computer (default)</option><option value="kaggle">Kaggle GPU worker (experimental)</option></select></label>
+      ${OPTIONS.map(([key, title, text]) => `<label class="setting-row" data-setting="${key}"><span><b>${title}</b><span class="muted">${text}</span></span>
       <span class="toggle ${settings[key] ? 'on' : ''}" role="switch" aria-checked="${settings[key]}" aria-label="${title}" tabindex="0"></span></label>`).join('')}</div>
     <div class="actions"><button class="btn primary" data-close>Done</button></div></div></div>`);
   const close = () => { back.remove(); document.removeEventListener('keydown', keys); };
   const keys = event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } };
   back.addEventListener('click', event => { if (event.target === back || event.target.closest('[data-close]')) close(); });
+  const backend = back.querySelector('[data-render-backend]');
+  backend.value = settings.render_backend || 'local';
+  backend.addEventListener('change', async () => {
+    try { settings = await api.saveSettings({ render_backend: backend.value }); changed(); }
+    catch (error) { backend.value = settings.render_backend || 'local'; toast(error.message, 'error'); }
+  });
   back.querySelectorAll('[data-setting]').forEach(row => {
     const key = row.dataset.setting, toggle = row.querySelector('.toggle');
     const flip = async () => {

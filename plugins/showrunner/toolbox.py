@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +18,7 @@ from shared.utils.virtual_media import write_view
 
 from . import assemble, media, production as model, remake_groups, review, templates
 from .director import media_entries
+from .kaggle import KaggleError, KaggleJobs, kaggle_render_dispatch, keep_approved_take_selected
 
 MEDIA_SETTINGS = model.MEDIA_SETTINGS
 _REFERENCE = re.compile(r"^(@|[a-z]+:[0-9a-f]{6,}$)")  # an @alias path or a Gallery media id
@@ -33,6 +35,7 @@ GUIDE = """Read wangp://skills/showrunner/directing before directing a productio
 - Locked shots and cast members are the user's, and the user's verdicts override yours.
 - Choose templates as `template_advice` says (the cast's pictures as references, never as image_start) and fix the `warnings` returned.
 - A shot's settings hold only what the shot changes (prompt, media): its template brings the model, LoRAs and steps, the brief the resolution, its duration_s the length. `plan` validates them and returns what they will render at.
+- `render` follows the user's Showrunner setting: local is the default; Kaggle is an explicit experimental mode for its supported video subset. In Kaggle mode it returns a job id rather than a take; poll `kaggle_job` with that id until it finishes before directing a new batch, then review the imported takes as usual. Never resubmit an uncertain job.
 - Paths are given as you can use them in settings."""
 FULL_DOCUMENT_CHARACTERS = 28000  # what Deepy can read of one call
 SHOT_ROLES = ("cast_shots", "shots_without_cast", "cast_shots_lip_synced", "lip_synced_without_cast", "people_edits", "scene_edits", "pages", "pages_with_cast")  # template_advice's templates for shots
@@ -107,7 +110,9 @@ class ShowrunnerToolbox:
         plugin.register_deepy_action(self.cast, paths={"images": "read", "master": "read", "voice": "read"}, uses_gpu=False,
                                      summary="Add, update or remove a cast member: name, role, description, reference images, master image, voice description or sample.")
         plugin.register_deepy_action(self.speak, summary="Speak a shot's dialogue lines, each speaker in one voice for the whole production, and record the audio on the lines.")
-        plugin.register_deepy_action(self.render, summary="Generate a take of each listed shot from its document settings, record it and return its media id.")
+        plugin.register_deepy_action(self.render, summary="Generate the listed shots using the user's Showrunner render setting: local by default, or submit a supported Kaggle batch and return a resumable job id to poll.")
+        plugin.register_deepy_action(self.submit_kaggle_batch, uses_gpu=False, summary="Submit up to 8 preflighted video shots to the configured Kaggle worker; returns a resumable job id.")
+        plugin.register_deepy_action(self.kaggle_job, uses_gpu=False, summary="Resume or poll a Kaggle dataset/kernel job by id; verifies and imports completed outputs as ordinary reviewable Showrunner takes.")
         plugin.register_deepy_action(self.record_take, paths={"media": "read"}, uses_gpu=False, summary="Record media you made another way as a take of a shot.")
         plugin.register_deepy_action(self.verdict, uses_gpu=False, summary="Record your inspection of a take: ok or not, a short note and the measured values.")
         plugin.register_deepy_action(self.edit, paths={"song": "read"}, uses_gpu=False,
@@ -714,8 +719,20 @@ class ShowrunnerToolbox:
         final: at the brief's target resolution when it has a draft one, with the seed of the shot's take; only when the user asks for it."""
         target = self._production(ctx, production)
         self._only_the_fix(ctx, target, shots)
-        if target.doc["stage"] in ("planning", "review"):  # a plan the user chose not to review goes on to its shoot
+        if target.doc["stage"] in ("planning", "review"):
             target.apply([{"op": "stage", "stage": "shooting"}], by="system", record=False)
+        try:
+            dispatched = kaggle_render_dispatch(
+                self.showrunner.host.settings().get("render_backend", "local"),
+                shots,
+                resume=lambda: self._active_kaggle_job(ctx, target, shots),
+                submit=lambda: self.submit_kaggle_batch(ctx, production, shots, final=final, new_seed=new_seed),
+            )
+        except KaggleError as error:
+            raise ValueError(str(error)) from error
+        if dispatched is not None:
+            return {"revision": target.doc["revision"], "backend": "kaggle", **dispatched,
+                    "note": "The batch runs asynchronously. Poll kaggle_job with this job id; completed videos are imported as reviewable takes."}
         renders, covered = [], {}  # covered: shots another shot's render already gave a take in this call
         for index, shot_id in enumerate(shots):
             if ctx.cancelled():
@@ -741,12 +758,205 @@ class ShowrunnerToolbox:
         stale = model.stale_shots(target.snapshot(), shots)  # shots made from these, which their new takes no longer join
         return {"revision": target.doc["revision"], "renders": renders, **({"now_stale": stale} if stale else {})}
 
+    def _active_kaggle_job(self, ctx, target, shot_ids: list[str]) -> dict[str, Any] | None:
+        jobs_root = target.folder / "kaggle"
+        if not jobs_root.is_dir():
+            return None
+        requested = set(shot_ids)
+        for state_file in sorted(jobs_root.glob("*/state.json")):
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if requested.intersection(state.get("shot_ids", [])) and state.get("status") not in {"reconciled", "failed", "cancelled"}:
+                result = self.kaggle_job(ctx, target.id, state["request_id"])
+                result["resumed"] = True
+                return result
+        return None
+
+    def submit_kaggle_batch(self, ctx, production: str, shots: list[str], final: bool = False, new_seed: bool | int = False,
+                            request_id: str | None = None) -> dict[str, Any]:
+        """Submit a preflighted group of at most 8 ordinary video shots to the configured Kaggle worker.
+
+        The worker reads the versioned per-job Kaggle dataset containing the manifest and staged assets,
+        then writes wangp-kaggle-results.json plus one video per shot. It must honor request_id and manifest_sha256.
+        """
+        target = self._production(ctx, production)
+        self._only_the_fix(ctx, target, shots)
+        if not shots or len(shots) > 8 or len(set(shots)) != len(shots):
+            raise ValueError("Choose 1-8 distinct shot ids for one Kaggle batch.")
+        if target.snapshot().get("remake"):
+            raise ValueError("Kaggle batches currently support ordinary generated shots, not grouped remake edits.")
+        config = self.showrunner.host.plugin.config()
+        kernel_dir = config.get("kaggle_kernel_dir")
+        if not kernel_dir:
+            raise ValueError("Set kaggle_kernel_dir in Showrunner's config.json to a prepared Kaggle kernel directory first.")
+        doc = target.snapshot()
+        catalog = self._catalog(doc)
+        workspace = self.showrunner.host.production_workspace(doc["title"], target.folder / "media")
+        batch, setting_pairs = [], []
+        for shot_id in shots:
+            shot = model.find(doc["shots"], shot_id, "shot")
+            if shot["locked"]:
+                raise ValueError(f"{shot_id} is locked by the user.")
+            if shot["status"] in ("queued", "rendering"):
+                raise ValueError(f"{shot_id} already has a render in progress.")
+            if shot.get("prompt_stale"):
+                raise ValueError(f"{shot_id} has a stale prompt; update it before rendering.")
+            entry = templates.resolve(catalog, shot["generation"].get("template"))
+            if entry is None or entry["task"] not in templates.VIDEO_TASKS:
+                raise ValueError(f"{shot_id} does not use a currently available video template.")
+            settings, _base_loras = self._generation_with_loras(ctx, target, shot, final)
+            self._slice_song(ctx, target, doc, shot, settings)
+            if new_seed is not False:
+                settings["seed"] = -1 if new_seed is True else int(new_seed)
+            elif final and (take := model.chosen_take(shot)) and take.get("kind", "video") == "video":
+                if (seed := media.generation_seed(target.resolve(take["path"]))) is not None:
+                    settings["seed"] = seed
+            setting_pairs.append((shot_id, settings))
+            _session, effective = self.showrunner.host.generation_settings(settings, workspace)
+            real_settings = self._real_paths(ctx, effective)
+
+            def resolve_media(value):
+                if isinstance(value, list):
+                    return [resolve_media(item) for item in value]
+                if not isinstance(value, str) or not value:
+                    return value
+                if re.fullmatch(r"(?:visual|audio):[0-9a-f]{12}", value):
+                    path = self.showrunner.media_of(target.id, value)
+                    if path is None:
+                        raise ValueError(f"{shot_id} refers to missing Gallery media {value}.")
+                    return str(path)
+                return str(ctx.resolve(value))
+
+            real_settings = {key: resolve_media(value) if key in MEDIA_SETTINGS else value for key, value in real_settings.items()}
+            automatic_refs = bool(entry["refs"] and entry["task"] not in templates.EDIT_TASKS
+                                  and not (shot["generation"].get("settings") or {}).get("image_refs"))
+            cast_references = []
+            for ref_index, (member, _path) in enumerate(self._pictured_cast(doc, shot)):
+                look = model.look_for(member, shot)
+                cast_references.append({"id": member["id"], "name": member["name"], "role": member.get("role", ""),
+                                        "description": member.get("description", ""), "look": (look or {}).get("name"),
+                                        "image_ref_index": ref_index if automatic_refs else None})
+            batch.append({"shot_id": shot_id, "template": templates.entry_name(entry), "model_type": entry.get("model_type"),
+                          "settings": real_settings, "status_before": shot["status"], "revision_before": shot.get("updated_rev", 0), "title": shot.get("title", ""),
+                          "section": shot.get("section", ""), "intent": shot.get("intent", ""), "camera": shot.get("camera", ""),
+                          "duration_s": shot.get("duration_s"), "cast": list(shot.get("cast") or []),
+                          "cast_references": cast_references,
+                          "dialogue": [{key: line[key] for key in ("speaker", "line", "note", "own") if key in line}
+                                       for line in shot.get("dialogue") or []]})
+        problems, _renders = self._check_settings(ctx, setting_pairs)
+        if problems:
+            raise ValueError("Kaggle batch failed WanGP preflight: " + "; ".join(problems))
+        request_id = request_id or uuid.uuid4().hex
+        try:
+            lock_root = self.showrunner.host.plugin.settings_folder() / "kaggle-jobs"
+            job = KaggleJobs(target.folder, lock_root=lock_root).submit(kernel_dir, request_id, batch, set(MEDIA_SETTINGS))
+        except KaggleError as error:
+            raise ValueError(str(error)) from error
+        if job.get("status") == "failed":
+            ops = []
+            for shot in batch:
+                ops.append({"op": "update_shot", "shot": shot["shot_id"],
+                            "fields": {"status": shot.get("status_before", "planned")}})
+                if job.get("error"):
+                    ops.append({"op": "log", "text": f"Kaggle submission failed: {str(job['error'])[:500]}", "shot": shot["shot_id"]})
+            target.apply(ops, by="system", record=False)
+        else:
+            target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "queued"}} for shot_id in shots], by="system", record=False)
+        return {**job, "note": "The Kaggle kernel runs independently of WanGP. Poll with kaggle_job; completed videos are recorded as takes for the usual review flow."}
+
+    def kaggle_job(self, ctx, production: str, job_id: str) -> dict[str, Any]:
+        """Poll and reconcile one Kaggle job. A successful result becomes a take; inspect and approve it as usual."""
+        target = self._production(ctx, production, read=True)
+        lock_root = self.showrunner.host.plugin.settings_folder() / "kaggle-jobs"
+        jobs = KaggleJobs(target.folder, lock_root=lock_root)
+        try:
+            result = jobs.status(job_id)
+        except KaggleError as error:
+            raise ValueError(str(error)) from error
+        status = result.get("status")
+        state = jobs.state(job_id)
+        if status in ("queued", "submitted", "dataset_submitting", "dataset_pending", "unknown_dataset_create",
+                      "kernel_submitting", "unknown_after_push", "output_pending"):
+            for shot_id in state["shot_ids"]:
+                try:
+                    shot = model.find(target.snapshot()["shots"], shot_id, "shot")
+                except model.OperationError:
+                    continue
+                if not shot["locked"] and shot.get("updated_rev", 0) == state.get("shot_revision", {}).get(shot_id, 0) and shot["status"] not in ("rendered", "approved"):
+                    target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "queued"}}], by="system", record=False)
+        elif status == "running":
+            for shot_id in state["shot_ids"]:
+                try:
+                    shot = model.find(target.snapshot()["shots"], shot_id, "shot")
+                except model.OperationError:
+                    continue
+                if not shot["locked"] and shot.get("updated_rev", 0) == state.get("shot_revision", {}).get(shot_id, 0) and shot["status"] not in ("rendered", "approved"):
+                    target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "rendering"}}], by="system", record=False)
+        elif status in ("failed", "cancelled"):
+            for shot_id in state["shot_ids"]:
+                try:
+                    shot = model.find(target.snapshot()["shots"], shot_id, "shot")
+                except model.OperationError:
+                    continue
+                if shot["locked"] or shot.get("updated_rev", 0) != state.get("shot_revision", {}).get(shot_id, 0):
+                    continue
+                restored = "failed" if status == "failed" else state.get("shot_status_before", {}).get(shot_id, "planned")
+                target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": restored}},
+                              *([{"op": "log", "text": f"Kaggle render of {shot_id} {status}.", "shot": shot_id}] if status == "failed" else [])],
+                             by="system", record=False)
+        imported, failed, deferred, discarded = [], [], [], []
+        if status == "complete":
+            by_shot = {item["shot_id"]: item for item in state["results"]}
+            for shot_id in state["shot_ids"]:
+                item = by_shot[shot_id]
+                note = f"kaggle:{job_id}:{shot_id}"
+                try:
+                    shot = model.find(target.snapshot()["shots"], shot_id, "shot")
+                except model.OperationError:
+                    jobs.mark_reconciled(job_id, shot_id)
+                    discarded.append(shot_id)
+                    continue
+                if item.get("status") != "done":
+                    if not shot["locked"] and shot.get("updated_rev", 0) == state.get("shot_revision", {}).get(shot_id, 0):
+                        target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "failed"}},
+                                      {"op": "log", "text": f"Kaggle render of {shot_id} failed: {str(item.get('error') or 'worker reported no details')[:500]}", "shot": shot_id}],
+                                     by="system", record=False)
+                    jobs.mark_reconciled(job_id, shot_id)
+                    failed.append(shot_id)
+                    continue
+                already_recorded = next((take for take in shot["takes"] if str(take.get("note") or "").startswith(note)), None)
+                if already_recorded is None:
+                    if shot["locked"]:
+                        deferred.append(shot_id)
+                        continue
+                    output = next(path for record, path in jobs.result_files(job_id) if record["shot_id"] == shot_id)
+                    settings = state["shot_settings"][shot_id]
+                    approved = keep_approved_take_selected(shot)
+                    changed = shot.get("updated_rev", 0) != state.get("shot_revision", {}).get(shot_id, 0)
+                    had_selection, previous_status = bool(shot.get("chosen_take")), shot["status"]
+                    take_note = note + ("; shot edited while the Kaggle render was running" if changed else "")
+                    take = self.showrunner.add_take(target.id, shot_id, output, by="deepy", settings=settings, note=take_note, choose=not (approved or changed))
+                    if approved:
+                        target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "approved"}}], by="system", record=False)
+                    elif changed and not had_selection:
+                        target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"chosen_take": None, "status": previous_status}}],
+                                     by="system", record=False)
+                    imported.append({"shot": shot_id, "take": take["take"]})
+                else:
+                    imported.append({"shot": shot_id, "take": already_recorded["id"], "already_reconciled": True})
+                jobs.mark_reconciled(job_id, shot_id)
+        return {**result, "status": jobs.state(job_id)["status"], "imported": imported, "failed": failed,
+                "deferred": deferred, "discarded": discarded}
+
     def render_shot(self, ctx, target, shot_id: str, new_seed: bool | int = False, index: int = 0, total: int = 1, by: str = "deepy", final: bool = False,
                     requested: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
         """One take of a shot, from its generation: its lines spoken first when they are not yet. What happened, for its report. by "user": the user's Render now, which no showrunner directs.
         final: at the target resolution, with the seed of the take it follows. A remake's shot rendered with its neighbours (remake_groups) gives them a take too: as their
         chosen one when they are in `requested` or have none, else beside the one they use."""
         shot = model.find(target.snapshot()["shots"], shot_id, "shot")
+        for state_file in (target.folder / "kaggle").glob("*/state.json"):
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if shot_id in state.get("shot_ids", []) and state.get("status") not in ("reconciled", "failed", "cancelled"):
+                return {"shot": shot_id, "error": f"Waiting for Kaggle job {state.get('request_id')}; poll kaggle_job before starting another render."}
         if shot["locked"] and by == "deepy":
             return {"shot": shot_id, "error": "locked by the user"}
         if shot.get("prompt_stale") and by == "deepy":

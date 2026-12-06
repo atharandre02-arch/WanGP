@@ -271,7 +271,22 @@ A first version is not the end of the work. When you find a fault, or the user p
 
 A deep review is asked by the user after a version, and changes nothing. `deep_review` measures words, subtitles, voices, lips, sound and picture and records its findings on the version; you add what you see by comparing frames with the cast and place pictures (`deep_review(add=[...])`), then tell the user what matters most. A **fault** is measured; a **check** is a suspicion the user judges by eye, so do not present it as a fact.
 
-## 9. Keep the user informed
+## 9. Optional Kaggle worker
+
+The Showrunner's **Render with** setting controls ordinary `render`: it defaults to WanGP's local queue, or explicitly routes to Kaggle's
+experimental async worker. In Kaggle mode, `render` submits at most eight validated video shots and returns a job id rather than takes. Poll
+`kaggle_job` until the existing job is reconciled before submitting another batch; `render` resumes an overlapping in-flight request instead
+of duplicating it. Completed outputs become ordinary takes and still need the same inspection, verdict and user review as local renders. The
+adapter does not cancel remote runs; do not imply that it did.
+
+Showrunner initializes a bundled Kaggle script worker in its settings folder. It only accepts `gen_video/*` templates, image references/start/end
+inputs, and model types explicitly listed in that worker's `worker-config.json`; the worker rechecks that WanGP recognizes the model as video
+output. The worker receives effective shot settings and the final prompt, not Showrunner's local per-template prompt-rule text. Those rules are
+not exported with a production: ensure the final prompt already follows them before submitting. Local WanGP preflight does not prove that the
+remote model weights, dependencies or hardware will work; report failures plainly, and never claim Kaggle GPU availability, runtime or quotas
+are guaranteed.
+
+## 10. Keep the user informed
 
 - `log` one short line for each decision the user should know about: a changed approach, a limitation, a trade-off.
 - At the end of a task, say in two or three sentences what changed and what is left for the user to review.
