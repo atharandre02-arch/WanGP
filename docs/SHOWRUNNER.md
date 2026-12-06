@@ -264,6 +264,79 @@ You can make a production by hand, with no language model at all: to keep every 
 
 A shot without a prompt gets one made from what you wrote (what happens, the camera, who is in it, the brief's look), word for word: open **Prompt** in the shot's panel to change it. A shot without a chosen model takes the brief's for what it shows. Lines of dialogue are recorded first in their speakers' voices, as when the showrunner shoots, unless **Voices** in the Brief is on **From the video model**: then they join the prompt when the shot renders, and a shot without a chosen model takes one that can say them. Nobody checks these takes, and nothing is retried or assembled by itself.
 
+## Kaggle GPU batches (experimental)
+
+Showrunner normally renders on WanGP's local queue. For an on-demand Kaggle run, a bundled WanGP worker script can receive up to eight ordinary video shots in one batch. The production, references, review, retakes and assembly remain local; Kaggle is only a worker. It is not an inbound service, and WanGP does not assume Kaggle provides a stable endpoint.
+
+On first read of Showrunner's config, WanGP initializes `settings/showrunner/kaggle-worker` (under the active `--settings` directory) with the versioned entrypoint, metadata and contract configuration, and sets `kaggle_kernel_dir` to that directory. It does not overwrite an existing worker directory. Install and authenticate the current Kaggle CLI locally; keep its credentials in Kaggle CLI's local credential store, outside the worker directory. Never put a Kaggle token in worker files, Kaggle metadata, a production, a log, a manifest or a commit. The adapter rejects common credential-file names and symbolic links, but review all files before pushing.
+
+Choose **Settings → Render with → Kaggle GPU worker** to route Deepy's ordinary video-shoot action through the remote worker; **WanGP on this computer** remains the default. Kaggle mode is explicit and experimental: the same Showrunner `render` action still resolves the production's templates, cast/look and place references, final prompt/settings, and normal `wangp_validate` preflight, then returns a job id while the worker runs. Deepy polls `kaggle_job`, resumes an existing job rather than resubmitting its shots, and imports checked output as ordinary takes for the existing review/retake/assembly flow. The configured local mode keeps the previous synchronous render behavior. A remote call is one batch of at most 8 shots; unsupported templates/settings fail explicitly and are not silently rendered locally. Larger shoots must be split and the current job reconciled before submitting the next batch.
+
+**Prepare WanGP source and weights.** The worker calls the existing `shared.api.WanGPSession` headless API; it needs WanGP source code and model assets inside Kaggle. From a reviewed WanGP checkout, a code-only source snapshot can be staged without `.git`, untracked files or ignored local settings:
+
+```sh
+mkdir -p /tmp/wangp-kaggle-source
+git -C /path/to/WanGP archive --format=tar HEAD | tar -xf - -C /tmp/wangp-kaggle-source
+kaggle datasets init -p /tmp/wangp-kaggle-source
+```
+
+Edit its generated `dataset-metadata.json` to use your private dataset ID, inspect the archive for large or sensitive tracked files, then publish/version it with Kaggle's current `kaggle datasets create -p ...` / `kaggle datasets version -p ...` commands. `git archive` contains only the committed revision, not local edits. Put the complete code tree in one `wangp-source.zip` with `wgp.py` and `shared/api.py` at the ZIP root: Kaggle's `--dir-mode skip` ignores nested directories, so uploading the source tree directly leaves an incomplete dataset. Kaggle may expand that ZIP into a tree at upload/mount time; the worker accepts the expanded tree or safely extracts an intact ZIP into temporary writable storage because WanGP bootstraps FFmpeg relative to its source root. Attach a separate private, code-free dataset for each immutable model bundle; put its bare reference in kernel `dataset_sources` and its exact version in `worker-config.json` under `model_datasets`. The adapter verifies that reference is ready at that version before staging a job, records both in the manifest, and the worker adds the mounted dataset to WanGP's read-only checkpoint search paths. No model weights or Python dependency stack are bundled by this adapter. If the Kaggle image has no system FFmpeg, WanGP's bootstrap may need internet access (the sample kernel metadata leaves `enable_internet` off, so enable it only if your reviewed setup needs it). Python package installation is off by default; `worker-config.json` can opt in to the worker's core runtime package set, which requires `enable_internet: true`. This does not install or choose Torch/CUDA; those must match Kaggle's GPU image. The worker does not blindly pip-install WanGP's full `requirements.txt`, whose extra model stacks can conflict with Kaggle's current image. Check the dependencies required by your chosen model against Kaggle's Python/CUDA runtime. Use attached datasets for weights when possible; gated sources, account access and weight-path configuration are not assumed.
+
+Edit the initialized `kernel-metadata.json`: replace `your-kaggle-username` and add exact Kaggle-generated dataset/model references, for example:
+
+```json
+{
+  "id": "your-kaggle-username/wangp-showrunner-worker",
+  "title": "WanGP Showrunner worker",
+  "code_file": "worker.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": false,
+  "dataset_sources": ["owner/wangp-source", "owner/wangp-models"],
+  "model_sources": []
+}
+```
+
+Use Kaggle's current metadata fields and the documented `owner/dataset-slug` form for `dataset_sources`; do not append an undocumented `/versions/N` suffix there. The kernel owner must be able to read each private source. In `worker-config.json`, list exact `model_type` identifiers under `supported_model_types` only after staging the model code/weights and validating that setup, and list attached weight datasets with their exact versions, for example `"model_datasets": [{"source": "owner/wangp-models", "version": 1}]`. Use a unique dataset slug for each model bundle and do not update it during a run. An empty model allowlist intentionally refuses generation. The local adapter rejects shots outside this allowlist; the worker independently checks that WanGP recognizes each model as video-output. This is a declared, tested model subset—not a guarantee that every WanGP model will run on Kaggle. VACE is not included by default: WanGP's local VACE path says nothing about a VACE bundle's license, Kaggle fit or runtime. `gen_video/*` templates and only `image_refs`, `image_start` and `image_end` image media are supported. Audio/video guides, edits, image/audio-only outputs, grouped remakes and arbitrary model-specific file inputs are excluded.
+
+Publish the prepared template once from the initialized directory:
+
+```sh
+kaggle kernels push --no-run -p <settings>/showrunner/kaggle-worker
+```
+
+`--no-run` is the Kaggle CLI's quick-save option: it publishes a version without executing the worker. Before using Showrunner, confirm the account that owns the kernel can create private datasets and access the private code/model datasets configured for the worker; no manual per-job dataset creation is required. Then call `submit_kaggle_batch` in the Deepy Showrunner toolbox with a production id and 1-8 shot ids. WanGP runs its normal template discovery and `wangp_validate` preflight first, expands the same local template settings used by its normal submit path, and creates a uniquely named private Kaggle dataset containing the versioned `wangp-kaggle-manifest.json`, worker config and a ZIP of only the batch's staged image assets. The dataset metadata uses the non-public-domain `other` license and says uploaded media remains the uploader's responsibility. The adapter does not pass Kaggle's opt-in public flag. It waits for `kaggle datasets status --format json` to report `ready` and version 1 before attaching the bare `owner/dataset-slug` reference to the kernel metadata and pushing the worker. The manifest and local state record that exact slug and version. Kaggle has mounted dataset sources both directly as `/kaggle/input/<dataset-slug>` and under `/kaggle/input/datasets/<owner>/<dataset-slug>` in our tests; the worker resolves both layouts, validates manifest/config/source identities, and safely resolves source and media archives before generation. A fresh per-job dataset is never updated, and one shared lock serializes pushes to the mutable kernel until results are reconciled. Private job datasets are retained locally and remotely for later inspection; delete a remote input dataset only after the job is reconciled and its outputs have been downloaded. If dataset creation times out, poll `kaggle_job` to reconcile that same unique slug; do not resubmit it or create a second kernel push. Call `kaggle_job` with the returned job id to poll dataset/kernel status; it downloads outputs only after completion and checks their identity before importing them as ordinary takes. Review and approve those takes on the Board as usual. `worker-config.json` may set `wangp_root` if more than one WanGP source tree is attached; otherwise the worker discovers a unique source root.
+
+The worker contract is intentionally small and versioned. It validates `wangp-kaggle-manifest.json` and each staged asset, then submits each shot through WanGP's `WanGPSession` queue/API while keeping one session alive for compatible groups. `wangp-kaggle-status.json` records per-shot progress; `wangp-kaggle-results.json` reports every shot exactly once and has the adapter-compatible shape:
+
+```json
+{
+  "schema_version": 1,
+  "request_id": "the-request-id-from-the-manifest",
+  "manifest_sha256": "the-manifest-hash-from-the-manifest",
+  "worker_source_sha256": "the-worker-code-file-hash-from-the-manifest",
+  "shots": [
+    {"shot_id": "s1", "status": "done", "outputs": ["videos/s1.mp4"]},
+    {"shot_id": "s2", "status": "error", "error": "worker-specific reason"}
+  ]
+}
+```
+
+Report every submitted shot exactly once; use `done` with one relative video filename or `error` with a short message. The adapter rejects missing, duplicate, mismatched or path-escaping results. The local worker-source hash matches the single `code_file` submitted by Kaggle CLI. The manifest records configured model dataset IDs/versions and the per-job input dataset's actual first version; model dataset versions are verified before submission and should remain immutable because kernel metadata references datasets by bare ID. The push response's numeric kernel version is recorded when the CLI exposes it, but the CLI status/output interface does not guarantee that it will, so WanGP does not invent a version number. CLI polling provides coarse dataset/kernel queued/running/completed status, not live percentage progress. GPU availability, accelerator type, runtime length, queue time, internet and quota are account- and policy-dependent; `enable_gpu` is only a request. The offline automated tests do not verify Kaggle account access, dependency compatibility, model weights, model/hardware fit, live limits or actual GPU results. The worker supports no automatic remote cancellation, automatic retries or Kaggle-to-WanGP callback. If submission or completion is uncertain, poll the existing job rather than resubmitting: an unknown dataset creation or kernel push intentionally blocks another push of that kernel until it is reconciled.
+
+### Not supported, not verified, or not licensed
+
+Local WanGP support is not evidence that a path works on Kaggle, and the `supported_model_types` allowlist is the only gate. The defaults include no model at all, and none of the following is part of the tested subset:
+
+- **VACE and other control/edition models.** WanGP can run VACE locally; that does not make a VACE bundle native to, or verified on, Kaggle. A VACE shot is only possible if its exact `model_type` is explicitly allowlisted in `worker-config.json` after you have staged its weights and a runtime path and seen it generate. The same applies to any model WanGP declares as video output whose Kaggle fit, weights or license you have not checked.
+- **Converted-weight bundles.** A complete VACE bundle is large (roughly 14.5 GB for the converted bundle this project reviewed) and may contain converted weights with no clear license. The Apache-2.0 license of the upstream base model does not by itself cover a third party's converted weights. The adapter downloads, bundles, verifies or grants no weight rights: it only attaches datasets you supply. Do not stage a converted-weight bundle unless you have confirmed its license and your right to use and redistribute it; "upstream is Apache-2.0" is not sufficient.
+- **Kaggle's Python 3.13 runtime.** Kaggle notebook images built after 1 October 2026 default to Python 3.13, while WanGP's documented setup is Python 3.11.14 with specific PyTorch/CUDA builds. No compatibility between that Python/CUDA stack and WanGP's has been shown. The worker does not install or select Torch or CUDA; `install_runtime_dependencies` installs only a pinned set of core Python packages, requires internet, and cannot change the interpreter or CUDA build. Treat a Python 3.13 image as unverified until a real run succeeds on that exact image.
+- **No staged resources.** This work stages no GPU, no model weights, no datasets and no credentials. GPU availability, quota, accelerator type, dataset storage and runtime are account- and policy-dependent. The offline tests do not cover any of them.
+
+There is no licensed VACE bundle and no documented, tested Kaggle runtime path in this repository, and none has been staged. To put a VACE or other unlisted model on Kaggle, the requirement is a licensed weight bundle plus a documented runtime path on the exact Kaggle image — not a WanGP model-list entry.
+
 ## The Timeline
 
 The **Timeline** plays the edit in the browser, at once, with no rendering: the chosen takes back to back with their trims and transitions,

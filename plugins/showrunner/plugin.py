@@ -137,9 +137,8 @@ class WanGPHost:
         payload = transcription.transcribe_media(str(path), timestamp_type="word", language=language, condition_on_previous_text=False)
         return [(word["word"], word["start"], word["end"]) for segment in payload["segments"] for word in segment.get("words", []) if word["start"] is not None and word["end"] is not None]
 
-    def submit_generation(self, settings: dict, workspace: str, on_progress=None):
-        """settings may name a Deepy template ("task/name"), as the shots' do: they start from its settings, as with wangp_generate (whose
-        expansion lives inside the MCP server): the template's example prompts dropped, the shot's keys over it, custom_settings merged."""
+    def generation_settings(self, settings: dict, workspace: str):
+        """Expand a Showrunner template exactly as submit_generation does, returning its session and effective settings."""
         session = self._client().web_session(workspace)
         if settings.get("template"):
             from shared.mcp.server import _deepy_template_settings
@@ -149,6 +148,11 @@ class WanGPHost:
             if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
                 merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
             settings = merged
+        return session, settings
+
+    def submit_generation(self, settings: dict, workspace: str, on_progress=None):
+        """settings may name a Deepy template ("task/name"): use its settings with the shot's prompt and overrides."""
+        session, settings = self.generation_settings(settings, workspace)
         return session.submit_task(settings, callbacks=_Progress(on_progress))
 
     def prompt_guide(self, model_type: str) -> str:
@@ -261,7 +265,10 @@ class WanGPHost:
     def settings(self) -> dict:
         """Showrunner's own settings (its Settings screen), for every production."""
         config = self.plugin.config()
-        return {"notify_turns": bool(config.get("notify_turns")), "cast_loras": bool(config.get("cast_loras")), "show_all_errors": bool(config.get("show_all_errors")), "show_deepy_tab": bool(config.get("show_deepy_tab")), "any_shot_length": bool(config.get("any_shot_length"))}
+        render_backend = config.get("render_backend", "local")
+        if render_backend not in ("local", "kaggle"):
+            raise ValueError(f"Unknown Showrunner render_backend {render_backend!r}; choose 'local' or 'kaggle'.")
+        return {"render_backend": render_backend, "notify_turns": bool(config.get("notify_turns")), "cast_loras": bool(config.get("cast_loras")), "show_all_errors": bool(config.get("show_all_errors")), "show_deepy_tab": bool(config.get("show_deepy_tab")), "any_shot_length": bool(config.get("any_shot_length"))}
 
     def save_settings(self, **fields) -> None:
         self.plugin.save_config(**fields)
@@ -327,10 +334,21 @@ class ShowrunnerPlugin(WAN2GPPlugin):
 
     def config(self) -> dict:
         path = self.settings_folder() / "config.json"
-        config = {"productions_root": str(self.settings_folder() / "productions")}
+        config = {
+            "productions_root": str(self.settings_folder() / "productions"),
+            "kaggle_kernel_dir": str(self.settings_folder() / "kaggle-worker"),
+        }
+        needs_save = not path.is_file()
         if path.is_file():
-            config.update(json.loads(path.read_text(encoding="utf-8")))
-        else:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            needs_save = "kaggle_kernel_dir" not in saved
+            config.update(saved)
+        if not isinstance(config.get("kaggle_kernel_dir"), str) or not config["kaggle_kernel_dir"].strip():
+            config["kaggle_kernel_dir"] = str(self.settings_folder() / "kaggle-worker")
+            needs_save = True
+        from .kaggle import initialize_worker_template
+        initialize_worker_template(config["kaggle_kernel_dir"])
+        if needs_save:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(config, indent=1), encoding="utf-8")
         return config

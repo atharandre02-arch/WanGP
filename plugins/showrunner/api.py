@@ -11,7 +11,7 @@ import uuid
 import zipfile
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -71,6 +71,7 @@ class Archived(BaseModel):
 
 
 class Settings(BaseModel):
+    render_backend: Literal["local", "kaggle"] | None = None
     notify_turns: bool | None = None
     cast_loras: bool | None = None
     show_all_errors: bool | None = None
