@@ -286,6 +286,13 @@ not exported with a production: ensure the final prompt already follows them bef
 remote model weights, dependencies or hardware will work; report failures plainly, and never claim Kaggle GPU availability, runtime or quotas
 are guaranteed.
 
+Do not offer VACE or any model outside the worker's allowlist as a Kaggle option. WanGP's local VACE path does not make a VACE bundle native to
+Kaggle: a complete converted-weight bundle is large (roughly 14.5 GB), its license is not clear, and Apache-2.0 on the upstream base model does
+not cover converted weights. Kaggle's default Python 3.13 image is also not shown compatible with WanGP's Python 3.11/PyTorch/CUDA setup, and
+the worker does not install or select Torch/CUDA. There is no licensed VACE bundle and no documented, tested Kaggle runtime path in this
+repository, and none has been staged. If the user asks for one, say that it needs a licensed bundle and a documented runtime path on the exact
+image, and check the worker's allowlist and `docs/SHOWRUNNER.md` before proposing it.
+
 ## 10. Keep the user informed
 
 - `log` one short line for each decision the user should know about: a changed approach, a limitation, a trade-off.
